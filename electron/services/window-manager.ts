@@ -70,8 +70,8 @@ export class WindowManager {
 
   public onMainAppReady(listener: () => void): () => void {
     if (this.isMainAppLoaded && !this.mainLastHttpError) {
-      try { listener(); } catch {}
-      return () => {};
+      try { listener(); } catch { }
+      return () => { };
     }
     this.mainAppReadyListeners.push(listener);
     return () => {
@@ -145,7 +145,7 @@ export class WindowManager {
     } catch (err) {
       try {
         if (fs.existsSync(tmpConfigPath)) fs.unlinkSync(tmpConfigPath);
-      } catch {}
+      } catch { }
       console.warn('[WindowManager] 保存语言配置失败:', err);
     }
   }
@@ -164,9 +164,9 @@ export class WindowManager {
   /**
    * 全局设置并同步应用语言（14 种核心语言支持）
    */
-    /**
-   * 根据当前或指定语言获取对应 Tab 的本地化显示标题
-   */
+  /**
+ * 根据当前或指定语言获取对应 Tab 的本地化显示标题
+ */
   public getTabDisplayTitle(tabId: string, lang?: string): string {
     const loc = getLocale(lang || this.currentLanguage);
     if (tabId === 'main') return APP_CONFIG.appName;
@@ -1191,7 +1191,7 @@ export class WindowManager {
           let openHost = '';
           try {
             openHost = new URL(url).hostname.toLowerCase();
-          } catch {}
+          } catch { }
           const isMainDomain = isOwnSiteUrl(url) || (!app.isPackaged && (openHost === 'localhost' || openHost === '127.0.0.1'));
           if (isMainDomain) {
             mainView.webContents.loadURL(url).catch((e) => {
@@ -1263,11 +1263,11 @@ export class WindowManager {
         this.mainLastHttpError = null;
       }
       notifyLanguageChange(url);
-      setTimeout(() => this.getMainAuthToken().catch(() => {}), 1500);
+      setTimeout(() => this.getMainAuthToken().catch(() => { }), 1500);
     });
     mainView.webContents.on('did-navigate-in-page', (_e, url) => {
       notifyLanguageChange(url);
-      setTimeout(() => this.getMainAuthToken().catch(() => {}), 1000);
+      setTimeout(() => this.getMainAuthToken().catch(() => { }), 1000);
     });
     mainView.webContents.on('did-start-loading', () => {
       if (this.blankCheckTimer) {
@@ -1281,8 +1281,7 @@ export class WindowManager {
     mainView.webContents.on('dom-ready', () => {
       const curUrl = mainView.webContents.getURL() || '';
       if (!this.mainLastHttpError && curUrl && curUrl !== 'about:blank' && !curUrl.startsWith('chrome-error://')) {
-        this.hideLoadingOverlay();
-        setTimeout(() => this.getMainAuthToken().catch(() => {}), 1000);
+        setTimeout(() => this.getMainAuthToken().catch(() => { }), 1000);
       }
     });
     mainView.webContents.on('did-finish-load', () => {
@@ -1298,7 +1297,7 @@ export class WindowManager {
       }
 
       this.hideLoadingOverlay();
-      setTimeout(() => this.getMainAuthToken().catch(() => {}), 1500);
+      setTimeout(() => this.getMainAuthToken().catch(() => { }), 1500);
 
       // 白屏兜底检测：防止前端 JS 异常或水合崩溃导致 DOM 空白无内容
       if (this.blankCheckTimer) {
@@ -1792,7 +1791,7 @@ export class WindowManager {
           const dlHost = new URL(APP_CONFIG.downloadUrl).hostname;
           if (dlHost) filterUrls.push(`*://${dlHost}/*`);
         }
-      } catch {}
+      } catch { }
       const filter = {
         urls: Array.from(new Set(filterUrls)),
       };
@@ -1853,7 +1852,7 @@ export class WindowManager {
               let initHost = '';
               try {
                 initHost = new URL(initiator).hostname.toLowerCase();
-              } catch {}
+              } catch { }
               if (initHost !== 'localhost' && initHost !== '127.0.0.1' && initHost !== '[::1]') {
                 return callback({ cancel: true });
               }
@@ -2056,7 +2055,7 @@ export class WindowManager {
           return decrypted.trim();
         }
       }
-    } catch (_) {}
+    } catch (_) { }
     return '';
   }
 
@@ -2123,14 +2122,20 @@ export class WindowManager {
       }
     } catch (_) { }
 
-    // 若主站当前已正常加载于自有域名，但 localStorage 与 Cookie 均无有效 Token，说明用户已在网页退出登录；必须同步清空本地缓存文件，严禁复用旧会话
+    // 若主站当前已正常加载于自有域名，但 localStorage 与 Cookie 均无有效 Token，说明用户已在网页退出登录；必须同步清空本地缓存文件，严禁复用旧会话，并停止后台渲染轮询
     if (isMainTabOnOwnSite) {
       this.lastSavedSessionToken = '';
       try {
         if (fs.existsSync(sessionFile)) {
           fs.unlinkSync(sessionFile);
         }
-      } catch (_) {}
+      } catch (_) { }
+      try {
+        if (renderManager.getState().status === 'running') {
+          console.log('[WindowManager] 检测到主站已退出登录，自动停止后台视频渲染轮询');
+          renderManager.stopRender();
+        }
+      } catch (_) { }
       return '';
     }
 
@@ -2143,7 +2148,7 @@ export class WindowManager {
           return this.decryptTokenString(parsed.token);
         }
       }
-    } catch (_) {}
+    } catch (_) { }
 
     return '';
   }
@@ -2158,7 +2163,7 @@ export class WindowManager {
     try {
       const oauthHost = new URL(oauthUrl).hostname.toLowerCase();
       isGoogleAuth = oauthHost === 'accounts.google.com' || oauthHost === 'google.com' || oauthHost.endsWith('.google.com');
-    } catch {}
+    } catch { }
 
     // Google OAuth：Google 官方全面禁止嵌入式 WebView
     // 遵循官方安全规范：系统浏览器授权 + 线上已登记的 Callback 桥接回传至客户端本地 Loopback HTTP 服务
@@ -2432,7 +2437,7 @@ export class WindowManager {
    * 打开独立视频播放/浏览窗口（支持远程 MP4/音视频直链与本地渲染生成的音视频文件）
    * 优先使用独立原生 HTML5 弹窗秒开播放，支持空格播放/暂停、Esc 退出及一键调用系统播放器
    */
-    public getVideoPlayerHtmlPath(): string {
+  public getVideoPlayerHtmlPath(): string {
     const candidates = [
       path.join(app.getAppPath(), 'electron', 'views', 'video-player.html'),
       path.join(app.getAppPath(), 'dist-electron', 'views', 'video-player.html'),

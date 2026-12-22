@@ -3784,6 +3784,7 @@ async function fetchWaitingTasks(
         client: scope === 'current_user' ? 'electron' : 'cli',
         scope,
       }),
+      signal: AbortSignal.timeout(15000),
     });
 
     if (!res.ok) {
@@ -4033,6 +4034,7 @@ export async function updateTaskStatus(
             videoSize,
             videos,
           }),
+          signal: AbortSignal.timeout(15000),
         });
         const data = await res.json().catch(() => ({}));
         if (res.status === 409 && status === 'waiting_render' && data?.isLocked) {

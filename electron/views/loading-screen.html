@@ -542,6 +542,8 @@
       setProgress(15);
       document.body.classList.remove('fade-out');
       document.getElementById('errorCard').classList.remove('visible');
+      document.getElementById('spinnerRing').style.borderTopColor = '#4f46e5';
+      document.getElementById('spinnerRing').style.borderRightColor = '#06b6d4';
       applyLanguage(currentLang);
 
       // 模拟自然平滑加载进度 (15% -> 40% -> 75% -> 88%)
@@ -585,6 +587,7 @@
 
     function showError(msg) {
       stopProgressSimulation();
+      document.body.classList.remove('fade-out');
       const dict = I18N[currentLang] || I18N.zh;
       document.getElementById('loadingSubtitle').textContent = msg || dict.errorMsg;
       document.getElementById('errorMsg').textContent = msg || dict.errorMsg;
