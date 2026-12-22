@@ -3959,6 +3959,13 @@ async function claimNextTask(
 }
 
 let lastSuccessfulModule: VideoModule = 'ap-calculus-frq';
+const pollClientErrorCounts: Record<VideoModule, number> = {
+  'compare-english-word': 0,
+  'ap-calculus-mcq': 0,
+  'ap-calculus-frq': 0,
+};
+const disabledPollModules: Set<VideoModule> = new Set();
+const MAX_MODULE_POLL_CLIENT_FAILURES = 3;
 
 async function claimNextTaskAnyModule(
   baseUrl: string,
@@ -3966,11 +3973,17 @@ async function claimNextTaskAnyModule(
   scope: 'current_user' | 'all_users' = activeClientScope
 ): Promise<any | null> {
   const allModules: VideoModule[] = ['compare-english-word', 'ap-calculus-mcq', 'ap-calculus-frq'];
+  const activeModules = allModules.filter((m) => !disabledPollModules.has(m));
+  if (activeModules.length === 0) {
+    const err: any = new Error('所有渲染模块接口均不可用');
+    err.status = 404;
+    throw err;
+  }
+
   // 智能记忆亲和性：优先探测最近成功抢单的模块，避免每次批量任务都产生 2 次冗余无效 HTTP 与 D1 请求
-  const orderedModules = [
-    lastSuccessfulModule,
-    ...allModules.filter((m) => m !== lastSuccessfulModule),
-  ];
+  const orderedModules = disabledPollModules.has(lastSuccessfulModule)
+    ? activeModules
+    : [lastSuccessfulModule, ...activeModules.filter((m) => m !== lastSuccessfulModule)];
 
   let lastError: any = null;
   let errorCount = 0;
@@ -3978,6 +3991,7 @@ async function claimNextTaskAnyModule(
   for (const mod of orderedModules) {
     try {
       const task = await claimNextTask(baseUrl, token, scope, mod);
+      pollClientErrorCounts[mod] = 0;
       if (task) {
         lastSuccessfulModule = mod;
         return task;
@@ -3986,12 +4000,19 @@ async function claimNextTaskAnyModule(
       if (err?.status === 401 || err?.status === 403) {
         throw err;
       }
+      if (err?.status === 400 || err?.status === 404 || err?.status === 405 || err?.status === 410 || err?.status === 422) {
+        pollClientErrorCounts[mod] = (pollClientErrorCounts[mod] || 0) + 1;
+        if (pollClientErrorCounts[mod] >= MAX_MODULE_POLL_CLIENT_FAILURES) {
+          disabledPollModules.add(mod);
+          log(localizeScriptLog(`🛑 [${mod}] 轮询接口连续 ${pollClientErrorCounts[mod]} 次返回 HTTP ${err.status}，已自动屏蔽该模块轮询`), 'yellow');
+        }
+      }
       errorCount++;
       lastError = err;
     }
   }
 
-  // 若全部模块均请求失败（例如全线 404/429/5xx 或断网），向上抛出以触发退避保护
+  // 若全部活跃模块均请求失败（例如全线 404/429/5xx 或断网），向上抛出以触发退避保护
   if (errorCount === orderedModules.length && lastError) {
     throw lastError;
   }
