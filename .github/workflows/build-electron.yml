@@ -193,7 +193,8 @@ jobs:
     name: Build macOS
     needs: [cleanup-previous-runs]
     if: github.event_name == 'push' || contains(github.ref_name, '-all') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos'))
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -472,7 +473,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos, build-linux]
-    if: github.event_name == 'workflow_dispatch' && inputs.create_release == true
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.create_release == true && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success')
     runs-on: ubuntu-latest
 
     steps:
