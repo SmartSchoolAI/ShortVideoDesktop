@@ -572,6 +572,25 @@ export class WindowManager {
     });
   }
 
+  private reloadMainTab(): void {
+    const mainTab = this.tabs.get('main');
+    if (!mainTab || mainTab.view.webContents.isDestroyed()) return;
+    this.mainLastHttpError = null;
+    this.isMainAppLoaded = false;
+    this.showLoadingOverlay();
+    const curUrl = mainTab.view.webContents.getURL() || '';
+    if (!curUrl || curUrl === 'about:blank' || curUrl.startsWith('chrome-error://')) {
+      const startUrl = this.getMainStartUrl();
+      if (startUrl) {
+        mainTab.view.webContents.loadURL(startUrl).catch((err) => {
+          this.showLoadingError(-2, err?.message || '站点加载失败');
+        });
+        return;
+      }
+    }
+    mainTab.view.webContents.reload();
+  }
+
   /**
    * 统一更新顶层视图堆叠顺序 (确保内容、Loading遮罩、TabBar 严丝合缝)
    */
@@ -722,9 +741,10 @@ export class WindowManager {
       const active = this.tabs.get(this.activeTabId);
       if (active) {
         if (this.activeTabId === 'main') {
-          this.showLoadingOverlay();
+          this.reloadMainTab();
+        } else {
+          active.view.webContents.reload();
         }
-        active.view.webContents.reload();
       }
     });
 
@@ -770,23 +790,7 @@ export class WindowManager {
 
     ipcMain.on('loading:retry', (event) => {
       if (!isLoadingSender(event)) return;
-      const mainTab = this.tabs.get('main');
-      if (mainTab && !mainTab.view.webContents.isDestroyed()) {
-        this.mainLastHttpError = null;
-        this.isMainAppLoaded = false;
-        this.showLoadingOverlay();
-        const curUrl = mainTab.view.webContents.getURL() || '';
-        if (!curUrl || curUrl === 'about:blank' || curUrl.startsWith('chrome-error://')) {
-          const startUrl = this.getMainStartUrl();
-          if (startUrl) {
-            mainTab.view.webContents.loadURL(startUrl).catch((err) => {
-              this.showLoadingError(-2, err?.message || '站点加载失败');
-            });
-            return;
-          }
-        }
-        mainTab.view.webContents.reload();
-      }
+      this.reloadMainTab();
     });
   }
 
@@ -1034,9 +1038,13 @@ export class WindowManager {
         const isRefreshKey = input.key === 'F5' || ((input.control || input.meta) && !input.shift && !input.alt && input.key.toLowerCase() === 'r');
         if (isRefreshKey) {
           event.preventDefault();
-          const active = this.tabs.get(this.activeTabId);
-          if (active && !active.view.webContents.isDestroyed()) {
-            active.view.webContents.reload();
+          if (this.activeTabId === 'main') {
+            this.reloadMainTab();
+          } else {
+            const active = this.tabs.get(this.activeTabId);
+            if (active && !active.view.webContents.isDestroyed()) {
+              active.view.webContents.reload();
+            }
           }
           return;
         }

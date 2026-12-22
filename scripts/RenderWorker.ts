@@ -3928,6 +3928,7 @@ async function claimNextTask(
         client: scope === 'current_user' ? 'electron' : 'cli',
         scope,
       }),
+      signal: AbortSignal.timeout(15000),
     });
 
     if (res.status === 401 || res.status === 403) {
@@ -6360,6 +6361,12 @@ async function listenSSEForModule(
         const retryAfterMs = parseRetryAfterMs(res);
         if (retryAfterMs) err.retryAfterMs = retryAfterMs;
         throw err;
+      }
+
+      const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (contentType && !contentType.includes('text/event-stream')) {
+        try { await res.body.cancel(); } catch {}
+        throw new Error(localizeScriptLog(`SSE 响应类型异常 (${contentType})`));
       }
 
       consecutiveAuthFailures = 0;

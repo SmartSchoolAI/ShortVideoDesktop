@@ -3892,6 +3892,23 @@ export function detectTaskModule(task: any): VideoModule {
   return 'compare-english-word';
 }
 
+function parseRetryAfterMs(res: Response): number | undefined {
+  try {
+    const raw = res.headers?.get?.('retry-after');
+    if (!raw) return undefined;
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(300000, secs * 1000);
+    }
+    const dateMs = Date.parse(raw);
+    if (!Number.isNaN(dateMs)) {
+      const diff = dateMs - Date.now();
+      if (diff > 0) return Math.min(300000, diff);
+    }
+  } catch {}
+  return undefined;
+}
+
 async function claimNextTask(
   baseUrl: string,
   token: string = CURRENT_AUTH_TOKEN,
@@ -3911,6 +3928,7 @@ async function claimNextTask(
         client: scope === 'current_user' ? 'electron' : 'cli',
         scope,
       }),
+      signal: AbortSignal.timeout(15000),
     });
 
     if (res.status === 401 || res.status === 403) {
@@ -3918,7 +3936,13 @@ async function claimNextTask(
       authErr.status = res.status;
       throw authErr;
     }
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const httpErr: any = new Error(`HTTP ${res.status} ${res.statusText || ''}`.trim());
+      httpErr.status = res.status;
+      const retryAfterMs = parseRetryAfterMs(res);
+      if (retryAfterMs) httpErr.retryAfterMs = retryAfterMs;
+      throw httpErr;
+    }
     const data = await res.json();
     if (data && data.success && data.task) {
       data.task.__module = module;
@@ -3926,8 +3950,10 @@ async function claimNextTask(
     }
     return null;
   } catch (err: any) {
-    if (err?.status === 401 || err?.status === 403) throw err;
-    return null;
+    if (err?.status) throw err;
+    const netErr: any = new Error(err?.message || '网络请求失败');
+    netErr.isNetworkError = true;
+    throw netErr;
   }
 }
 
@@ -3945,12 +3971,28 @@ async function claimNextTaskAnyModule(
     ...allModules.filter((m) => m !== lastSuccessfulModule),
   ];
 
+  let lastError: any = null;
+  let errorCount = 0;
+
   for (const mod of orderedModules) {
-    const task = await claimNextTask(baseUrl, token, scope, mod);
-    if (task) {
-      lastSuccessfulModule = mod;
-      return task;
+    try {
+      const task = await claimNextTask(baseUrl, token, scope, mod);
+      if (task) {
+        lastSuccessfulModule = mod;
+        return task;
+      }
+    } catch (err: any) {
+      if (err?.status === 401 || err?.status === 403) {
+        throw err;
+      }
+      errorCount++;
+      lastError = err;
     }
+  }
+
+  // 若全部模块均请求失败（例如全线 404/429/5xx 或断网），向上抛出以触发退避保护
+  if (errorCount === orderedModules.length && lastError) {
+    throw lastError;
   }
   return null;
 }
@@ -6211,7 +6253,13 @@ async function triggerQueue(
       if (!task) {
         // 尝试即刻连贯抢占下一个任务，实现批量任务流水线无缝渲染，免除空档等待
         const clientScope = options.scope || activeClientScope;
-        const nextTask = await claimNextTaskAnyModule(baseUrl, CURRENT_AUTH_TOKEN, clientScope);
+        let nextTask: any = null;
+        try {
+          nextTask = await claimNextTaskAnyModule(baseUrl, CURRENT_AUTH_TOKEN, clientScope);
+        } catch (claimErr: any) {
+          log(localizeScriptLog(`流水线接续抢单跳过 (${claimErr?.message || '请求异常'})`), 'yellow');
+          break;
+        }
         if (nextTask) {
           const modName = nextTask.__module === 'ap-calculus-frq' ? '[微积分 FRQ]' : nextTask.__module === 'ap-calculus-mcq' ? '[微积分 MCQ]' : '[对比学单词]';
           const taskDesc = nextTask.__module === 'ap-calculus-frq' || nextTask.__module === 'ap-calculus-mcq'
@@ -6256,12 +6304,18 @@ async function listenSSEForModule(
   const modLabel = module === 'ap-calculus-frq' ? '微积分 FRQ' : module === 'ap-calculus-mcq' ? '微积分 MCQ' : '对比学单词';
 
   let consecutiveAuthFailures = 0;
+  let consecutiveClientFailures = 0;
+  let consecutiveGeneralFailures = 0;
   const MAX_SSE_AUTH_FAILURES = 3;
+  const MAX_SSE_CLIENT_FAILURES = 3;
+  const MAX_SSE_GENERAL_FAILURES = 10;
 
   while (true) {
     if (isCircuitBreakerTripped) return;
     const sseAbortController = new AbortController();
     activeSseControllers.add(sseAbortController);
+    const connectStartedAt = Date.now();
+    let retryDelayMs = 10000;
     try {
       log(localizeScriptLog(`📡 正在建立 [${modLabel}] SSE 实时任务下发长连接: ${eventsUrl}...`), 'blue');
       const clientScope = options.scope || activeClientScope;
@@ -6289,17 +6343,41 @@ async function listenSSEForModule(
         continue;
       }
 
+      if (res.status === 400 || res.status === 404 || res.status === 405 || res.status === 410 || res.status === 422) {
+        consecutiveClientFailures++;
+        if (consecutiveClientFailures >= MAX_SSE_CLIENT_FAILURES) {
+          log(localizeScriptLog(`🛑 [${modLabel}] SSE 接口连续 ${consecutiveClientFailures} 次返回 HTTP ${res.status}，已停止该通道 SSE 重连（避免无效请求浪费）`), 'red');
+          return;
+        }
+        const clientBackoffMs = consecutiveClientFailures === 1 ? 15000 : 60000;
+        log(localizeScriptLog(`⚠️ [${modLabel}] SSE 接口异常 (HTTP ${res.status}，第 ${consecutiveClientFailures}/${MAX_SSE_CLIENT_FAILURES} 次)，${Math.round(clientBackoffMs / 1000)} 秒后重试...`), 'yellow');
+        await interruptibleSleep(clientBackoffMs);
+        continue;
+      }
+
       if (!res.ok || !res.body) {
-        throw new Error(localizeScriptLog(`无法建立 SSE 连接 (HTTP ${res.status})`));
+        const err: any = new Error(localizeScriptLog(`无法建立 SSE 连接 (HTTP ${res.status})`));
+        err.status = res.status;
+        const retryAfterMs = parseRetryAfterMs(res);
+        if (retryAfterMs) err.retryAfterMs = retryAfterMs;
+        throw err;
+      }
+
+      const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (contentType && !contentType.includes('text/event-stream')) {
+        try { await res.body.cancel(); } catch {}
+        throw new Error(localizeScriptLog(`SSE 响应类型异常 (${contentType})`));
       }
 
       consecutiveAuthFailures = 0;
+      consecutiveClientFailures = 0;
 
       log(localizeScriptLog(`⚡ [${modLabel}] SSE 任务长连接已打通！已进入「即时事件下发」监听状态。`), 'green');
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
+      let receivedUsefulEvent = false;
 
       while (true) {
         if (isCircuitBreakerTripped) {
@@ -6332,6 +6410,8 @@ async function listenSSEForModule(
           }
 
           if (eventName === 'new_task' && dataStr) {
+            receivedUsefulEvent = true;
+            consecutiveGeneralFailures = 0;
             if (isCircuitBreakerTripped) {
               try { await reader.cancel(); } catch (_) {}
               return;
@@ -6355,21 +6435,47 @@ async function listenSSEForModule(
               log(localizeScriptLog(`解析或抢占 [${modLabel}] SSE 任务异常: ${err.message}`), 'red');
             }
           } else if (eventName === 'ready') {
+            receivedUsefulEvent = true;
+            consecutiveGeneralFailures = 0;
             log(localizeScriptLog(`📡 服务端确认 [${modLabel}] 长连接就绪 (SSE Ready)`), 'gray');
           }
         }
+      }
+
+      const aliveMs = Date.now() - connectStartedAt;
+      if (aliveMs > 30000 || receivedUsefulEvent) {
+        consecutiveGeneralFailures = 0;
+        retryDelayMs = 5000 + Math.floor(Math.random() * 2000);
+      } else {
+        consecutiveGeneralFailures++;
+        if (consecutiveGeneralFailures >= MAX_SSE_GENERAL_FAILURES) {
+          log(localizeScriptLog(`🛑 [${modLabel}] SSE 连续 ${consecutiveGeneralFailures} 次异常闪断，已暂停该通道 SSE 重连`), 'red');
+          return;
+        }
+        const jitter = Math.floor(Math.random() * 3000);
+        retryDelayMs = Math.min(300000, 10000 * Math.pow(2, consecutiveGeneralFailures - 1)) + jitter;
+        log(localizeScriptLog(`[${modLabel}] SSE 连接短时断开 (${aliveMs}ms)，${Math.round(retryDelayMs / 1000)} 秒后退避重连...`), 'yellow');
       }
     } catch (err: any) {
       if (isCircuitBreakerTripped || sseAbortController.signal.aborted) {
         return;
       }
-      log(localizeScriptLog(`[${modLabel}] SSE 长连接中断: ${err.message}，5秒后自动重连...`), 'yellow');
+      consecutiveGeneralFailures++;
+      if (consecutiveGeneralFailures >= MAX_SSE_GENERAL_FAILURES) {
+        log(localizeScriptLog(`🛑 [${modLabel}] SSE 连续 ${consecutiveGeneralFailures} 次重连失败 (${err.message})，已停止该通道 SSE 重连`), 'red');
+        return;
+      }
+      const jitter = Math.floor(Math.random() * 3000);
+      retryDelayMs = err?.retryAfterMs
+        ? err.retryAfterMs + jitter
+        : Math.min(300000, 10000 * Math.pow(2, consecutiveGeneralFailures - 1)) + jitter;
+      log(localizeScriptLog(`[${modLabel}] SSE 长连接中断: ${err.message}，${Math.round(retryDelayMs / 1000)} 秒后退避重连 (${consecutiveGeneralFailures}/${MAX_SSE_GENERAL_FAILURES})...`), 'yellow');
     } finally {
       activeSseControllers.delete(sseAbortController);
     }
 
     if (isCircuitBreakerTripped) return;
-    await interruptibleSleep(5000);
+    await interruptibleSleep(retryDelayMs);
   }
 }
 
@@ -6467,7 +6573,10 @@ async function main() {
   // 主轮询循环：补偿 SSE 丢包/重连空档，每隔 POLL_INTERVAL_MS 向服务端原子抢单 (支持空闲智能自适应退避)
   let idlePollCount = 0;
   let consecutivePollAuthErrors = 0;
+  let consecutivePollClientErrors = 0;
+  let consecutivePollGeneralErrors = 0;
   const MAX_POLL_AUTH_FAILURES = 3;
+  const MAX_POLL_CLIENT_FAILURES = 5;
   while (true) {
     if (isCircuitBreakerTripped) {
       log(localizeScriptLog(`🛑 渲染器已触发同类错误 3 次熔断机制并停止，请排查原因修复后重新启动。`), 'red');
@@ -6479,6 +6588,8 @@ async function main() {
       if (!isProcessingQueue && pendingQueue.length === 0 && currentRunningTaskId == null) {
         const claimedTask = await claimNextTaskAnyModule(baseUrl, CURRENT_AUTH_TOKEN, clientScope);
         consecutivePollAuthErrors = 0;
+        consecutivePollClientErrors = 0;
+        consecutivePollGeneralErrors = 0;
         if (claimedTask) {
           idlePollCount = 0;
           const modName = claimedTask.__module === 'ap-calculus-frq' ? '[微积分 FRQ]' : claimedTask.__module === 'ap-calculus-mcq' ? '[微积分 MCQ]' : '[对比学单词]';
@@ -6507,7 +6618,7 @@ async function main() {
         break;
       }
 
-      const adaptiveInterval = Math.min(60000, POLL_INTERVAL_MS + Math.min(idlePollCount, 6) * 5000);
+      const adaptiveInterval = Math.min(120000, POLL_INTERVAL_MS + Math.min(idlePollCount, 9) * 10000);
       await interruptibleSleep(adaptiveInterval);
     } catch (e: any) {
       if (isCircuitBreakerTripped) {
@@ -6527,8 +6638,25 @@ async function main() {
         await interruptibleSleep(backoffMs);
         continue;
       }
-      log(localizeScriptLog(`轮询异常: ${e.message}`), 'red');
-      await interruptibleSleep(POLL_INTERVAL_MS);
+      if (e?.status === 400 || e?.status === 404 || e?.status === 405 || e?.status === 410 || e?.status === 422) {
+        consecutivePollClientErrors++;
+        if (consecutivePollClientErrors >= MAX_POLL_CLIENT_FAILURES) {
+          isCircuitBreakerTripped = true;
+          log(localizeScriptLog(`🛑 轮询抢单连续 ${consecutivePollClientErrors} 次接口异常 (HTTP ${e.status})，自动停止轮询进程以避免无效请求浪费！`), 'red');
+          triggerCircuitBreakerAbort();
+          process.exit(1);
+        }
+        const backoffMs = Math.min(300000, 30000 * Math.pow(2, consecutivePollClientErrors - 1));
+        log(localizeScriptLog(`⚠️ 轮询接口异常 (HTTP ${e.status}，第 ${consecutivePollClientErrors}/${MAX_POLL_CLIENT_FAILURES} 次)，${Math.round(backoffMs / 1000)} 秒后退避重试...`), 'yellow');
+        await interruptibleSleep(backoffMs);
+        continue;
+      }
+      consecutivePollGeneralErrors++;
+      const backoffMs = e?.retryAfterMs
+        ? e.retryAfterMs
+        : Math.min(300000, POLL_INTERVAL_MS * Math.pow(2, Math.min(consecutivePollGeneralErrors - 1, 4)));
+      log(localizeScriptLog(`轮询异常 (${e.message})，${Math.round(backoffMs / 1000)} 秒后退避重试...`), 'red');
+      await interruptibleSleep(backoffMs);
     }
   }
 }
