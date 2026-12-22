@@ -3913,6 +3913,11 @@ async function claimNextTask(
       }),
     });
 
+    if (res.status === 401 || res.status === 403) {
+      const authErr: any = new Error(`HTTP ${res.status} 鉴权失败`);
+      authErr.status = res.status;
+      throw authErr;
+    }
     if (!res.ok) return null;
     const data = await res.json();
     if (data && data.success && data.task) {
@@ -3920,7 +3925,8 @@ async function claimNextTask(
       return data.task;
     }
     return null;
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.status === 401 || err?.status === 403) throw err;
     return null;
   }
 }
@@ -6249,6 +6255,9 @@ async function listenSSEForModule(
   const eventsUrl = `${baseUrl.replace(/\/+$/, '')}/api/video/${module}/events/`;
   const modLabel = module === 'ap-calculus-frq' ? '微积分 FRQ' : module === 'ap-calculus-mcq' ? '微积分 MCQ' : '对比学单词';
 
+  let consecutiveAuthFailures = 0;
+  const MAX_SSE_AUTH_FAILURES = 3;
+
   while (true) {
     if (isCircuitBreakerTripped) return;
     const sseAbortController = new AbortController();
@@ -6266,9 +6275,25 @@ async function listenSSEForModule(
       );
       const res = await fetch(eventsUrl, { headers, signal: sseAbortController.signal });
 
+      if (res.status === 401 || res.status === 403) {
+        consecutiveAuthFailures++;
+        if (consecutiveAuthFailures >= MAX_SSE_AUTH_FAILURES) {
+          isCircuitBreakerTripped = true;
+          log(localizeScriptLog(`🛑 [${modLabel}] SSE 连续 ${consecutiveAuthFailures} 次鉴权失败 (HTTP ${res.status})，Token 已失效，自动熔断停止重连！`), 'red');
+          triggerCircuitBreakerAbort();
+          return;
+        }
+        const backoffMs = Math.min(300000, 15000 * Math.pow(2, consecutiveAuthFailures - 1));
+        log(localizeScriptLog(`⚠️ [${modLabel}] SSE 鉴权失败 (HTTP ${res.status}，第 ${consecutiveAuthFailures}/${MAX_SSE_AUTH_FAILURES} 次)，${Math.round(backoffMs / 1000)} 秒后重试...`), 'yellow');
+        await interruptibleSleep(backoffMs);
+        continue;
+      }
+
       if (!res.ok || !res.body) {
         throw new Error(localizeScriptLog(`无法建立 SSE 连接 (HTTP ${res.status})`));
       }
+
+      consecutiveAuthFailures = 0;
 
       log(localizeScriptLog(`⚡ [${modLabel}] SSE 任务长连接已打通！已进入「即时事件下发」监听状态。`), 'green');
 
@@ -6441,6 +6466,8 @@ async function main() {
 
   // 主轮询循环：补偿 SSE 丢包/重连空档，每隔 POLL_INTERVAL_MS 向服务端原子抢单 (支持空闲智能自适应退避)
   let idlePollCount = 0;
+  let consecutivePollAuthErrors = 0;
+  const MAX_POLL_AUTH_FAILURES = 3;
   while (true) {
     if (isCircuitBreakerTripped) {
       log(localizeScriptLog(`🛑 渲染器已触发同类错误 3 次熔断机制并停止，请排查原因修复后重新启动。`), 'red');
@@ -6451,6 +6478,7 @@ async function main() {
       // 如果当前已有任务正在执行或队列非空，跳过主动轮询，避免超额抢单
       if (!isProcessingQueue && pendingQueue.length === 0 && currentRunningTaskId == null) {
         const claimedTask = await claimNextTaskAnyModule(baseUrl, CURRENT_AUTH_TOKEN, clientScope);
+        consecutivePollAuthErrors = 0;
         if (claimedTask) {
           idlePollCount = 0;
           const modName = claimedTask.__module === 'ap-calculus-frq' ? '[微积分 FRQ]' : claimedTask.__module === 'ap-calculus-mcq' ? '[微积分 MCQ]' : '[对比学单词]';
@@ -6485,6 +6513,19 @@ async function main() {
       if (isCircuitBreakerTripped) {
         log(localizeScriptLog(`🛑 渲染器已触发同类错误 3 次熔断机制并停止，请排查原因修复后重新启动。`), 'red');
         process.exit(1);
+      }
+      if (e?.status === 401 || e?.status === 403) {
+        consecutivePollAuthErrors++;
+        if (consecutivePollAuthErrors >= MAX_POLL_AUTH_FAILURES) {
+          isCircuitBreakerTripped = true;
+          log(localizeScriptLog(`🛑 轮询抢单连续 ${consecutivePollAuthErrors} 次鉴权失败 (HTTP ${e.status})，Token 已失效，自动停止轮询进程！`), 'red');
+          triggerCircuitBreakerAbort();
+          process.exit(1);
+        }
+        const backoffMs = Math.min(300000, 15000 * Math.pow(2, consecutivePollAuthErrors - 1));
+        log(localizeScriptLog(`⚠️ 轮询鉴权失败 (HTTP ${e.status}，第 ${consecutivePollAuthErrors}/${MAX_POLL_AUTH_FAILURES} 次)，${Math.round(backoffMs / 1000)} 秒后退避重试...`), 'yellow');
+        await interruptibleSleep(backoffMs);
+        continue;
       }
       log(localizeScriptLog(`轮询异常: ${e.message}`), 'red');
       await interruptibleSleep(POLL_INTERVAL_MS);
