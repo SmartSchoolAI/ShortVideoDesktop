@@ -752,9 +752,9 @@ if (!gotTheLock) {
     const preloadPath = path.join(__dirname, 'preload.js');
     windowManager.createMainWindow(preloadPath);
 
-    // 客户端打开时：同时打开主站、系统日志和视频渲染三个TAB，主站是选中的TAB，后台自动启动视频渲染
-    // 统一初始化辅助 TAB 视图（系统日志与视频渲染后台进程）
+    // 客户端打开时：同时打开主站、系统日志和视频渲染三个TAB，主站是选中的TAB；待主站页面确认就绪后再自动启动视频渲染
     let auxTabsTimer: NodeJS.Timeout | null = null;
+    let hasRegisteredRenderAutoStart = false;
     const ensureDefaultAuxTabs = () => {
       if (auxTabsTimer) {
         clearTimeout(auxTabsTimer);
@@ -765,8 +765,16 @@ if (!gotTheLock) {
           console.log('[Main] 正在就绪【系统运行日志】与【视频渲染】TAB，主站保持激活选中...');
           windowManager.openLogsTab(false);
           windowManager.openRenderTab(false);
-          renderManager.startRender();
           windowManager.switchTab('main');
+
+          if (!hasRegisteredRenderAutoStart) {
+            hasRegisteredRenderAutoStart = true;
+            windowManager.onMainAppReady(() => {
+              renderManager.startRender().catch((err: any) => {
+                console.warn('[Main] 自动启动视频渲染失败:', err?.message || err);
+              });
+            });
+          }
         } catch (err: any) {
           console.error('[Main] 自动初始化 TAB 失败:', err);
         }

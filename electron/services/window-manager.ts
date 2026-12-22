@@ -61,7 +61,53 @@ export class WindowManager {
   private videoPlayerWindow: BrowserWindow | null = null;
   private externalWebWindow: BrowserWindow | null = null;
   private hideLoadingTimer: NodeJS.Timeout | null = null;
+  private blankCheckTimer: NodeJS.Timeout | null = null;
   private lastSavedSessionToken: string = '';
+  private mainAppReadyListeners: Array<() => void> = [];
+  private mainCrashCount: number = 0;
+  private lastMainCrashAt: number = 0;
+  private mainLastHttpError: { code: number; desc: string } | null = null;
+
+  public onMainAppReady(listener: () => void): () => void {
+    if (this.isMainAppLoaded && !this.mainLastHttpError) {
+      try { listener(); } catch {}
+      return () => {};
+    }
+    this.mainAppReadyListeners.push(listener);
+    return () => {
+      this.mainAppReadyListeners = this.mainAppReadyListeners.filter((l) => l !== listener);
+    };
+  }
+
+  private notifyMainAppReady(): void {
+    if (this.mainAppReadyListeners.length === 0) return;
+    const listeners = this.mainAppReadyListeners.splice(0);
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (err: any) {
+        console.warn('[WindowManager] mainAppReady listener 异常:', err?.message || err);
+      }
+    }
+  }
+
+  private getMainStartUrl(): string {
+    let startUrl = process.env.ELECTRON_START_URL || APP_CONFIG.siteUrl || APP_CONFIG.productionUrl || '';
+    if (startUrl && this.currentLanguage && this.currentLanguage !== 'zh') {
+      try {
+        const supportedLangRegex = new RegExp(
+          `^/(${SUPPORTED_LANGUAGES.map((item) => item.code).join('|')})(?:/|$)`,
+          'i'
+        );
+        const u = new URL(startUrl);
+        if (!u.pathname.match(supportedLangRegex)) {
+          u.pathname = `/${this.currentLanguage}${u.pathname}`;
+          startUrl = u.toString();
+        }
+      } catch { }
+    }
+    return startUrl;
+  }
 
   private loadPersistedLanguage(): string {
     try {
@@ -489,8 +535,10 @@ export class WindowManager {
    * 隐藏 Loading 遮罩层 (平滑淡出)
    */
   public hideLoadingOverlay(): void {
-    if (!this.isLoadingVisible || !this.loadingView || this.loadingView.webContents.isDestroyed()) return;
+    if (!this.loadingView || this.loadingView.webContents.isDestroyed()) return;
     this.isMainAppLoaded = true;
+    this.notifyMainAppReady();
+    if (!this.isLoadingVisible) return;
     this.loadingView.webContents.send('loading:status', {
       state: 'finishing',
     });
@@ -724,7 +772,19 @@ export class WindowManager {
       if (!isLoadingSender(event)) return;
       const mainTab = this.tabs.get('main');
       if (mainTab && !mainTab.view.webContents.isDestroyed()) {
+        this.mainLastHttpError = null;
+        this.isMainAppLoaded = false;
         this.showLoadingOverlay();
+        const curUrl = mainTab.view.webContents.getURL() || '';
+        if (!curUrl || curUrl === 'about:blank' || curUrl.startsWith('chrome-error://')) {
+          const startUrl = this.getMainStartUrl();
+          if (startUrl) {
+            mainTab.view.webContents.loadURL(startUrl).catch((err) => {
+              this.showLoadingError(-2, err?.message || '站点加载失败');
+            });
+            return;
+          }
+        }
         mainTab.view.webContents.reload();
       }
     });
@@ -1182,7 +1242,18 @@ export class WindowManager {
       } catch { }
     };
 
-    mainView.webContents.on('did-navigate', (_e, url) => {
+    mainView.webContents.on('did-navigate', (_e, url, httpResponseCode, httpStatusText) => {
+      if (typeof httpResponseCode === 'number' && httpResponseCode >= 400) {
+        this.mainLastHttpError = {
+          code: httpResponseCode,
+          desc: httpStatusText ? `HTTP ${httpResponseCode} (${httpStatusText})` : `HTTP ${httpResponseCode}`,
+        };
+        console.warn(`[WindowManager] 主站导航返回错误状态码: ${this.mainLastHttpError.desc} (${url})`);
+      } else if (url.startsWith('chrome-error://')) {
+        this.mainLastHttpError = { code: -2, desc: '页面加载失败 (chrome-error)' };
+      } else {
+        this.mainLastHttpError = null;
+      }
       notifyLanguageChange(url);
       setTimeout(() => this.getMainAuthToken().catch(() => {}), 1500);
     });
@@ -1191,43 +1262,119 @@ export class WindowManager {
       setTimeout(() => this.getMainAuthToken().catch(() => {}), 1000);
     });
     mainView.webContents.on('did-start-loading', () => {
+      if (this.blankCheckTimer) {
+        clearTimeout(this.blankCheckTimer);
+        this.blankCheckTimer = null;
+      }
       if (!this.isMainAppLoaded) {
         this.showLoadingOverlay();
       }
     });
     mainView.webContents.on('dom-ready', () => {
-      this.hideLoadingOverlay();
-      setTimeout(() => this.getMainAuthToken().catch(() => {}), 1000);
+      const curUrl = mainView.webContents.getURL() || '';
+      if (!this.mainLastHttpError && curUrl && curUrl !== 'about:blank' && !curUrl.startsWith('chrome-error://')) {
+        this.hideLoadingOverlay();
+        setTimeout(() => this.getMainAuthToken().catch(() => {}), 1000);
+      }
     });
     mainView.webContents.on('did-finish-load', () => {
-      notifyLanguageChange(mainView.webContents.getURL());
+      const curUrl = mainView.webContents.getURL() || '';
+      notifyLanguageChange(curUrl);
+      if (this.mainLastHttpError || !curUrl || curUrl === 'about:blank' || curUrl.startsWith('chrome-error://')) {
+        this.isMainAppLoaded = false;
+        this.showLoadingError(
+          this.mainLastHttpError?.code || -2,
+          this.mainLastHttpError?.desc || '页面未能正常加载，请点击重试'
+        );
+        return;
+      }
+
       this.hideLoadingOverlay();
       setTimeout(() => this.getMainAuthToken().catch(() => {}), 1500);
+
+      // 白屏兜底检测：防止前端 JS 异常或水合崩溃导致 DOM 空白无内容
+      if (this.blankCheckTimer) {
+        clearTimeout(this.blankCheckTimer);
+      }
+      this.blankCheckTimer = setTimeout(async () => {
+        this.blankCheckTimer = null;
+        if (mainView.webContents.isDestroyed()) return;
+        try {
+          const isBlank = await mainView.webContents.executeJavaScript(`
+            (function() {
+              try {
+                if (!document.body) return true;
+                var text = (document.body.innerText || '').trim();
+                if (text.length > 0) return false;
+                var hasMedia = Boolean(document.body.querySelector('img, svg, canvas, video, input, button, a, main, iframe'));
+                return !hasMedia;
+              } catch (e) {
+                return false;
+              }
+            })();
+          `);
+          if (isBlank) {
+            console.warn('[WindowManager] ⚠️ 检测到主站页面渲染白屏（DOM 无有效内容），展示错误恢复卡片');
+            this.isMainAppLoaded = false;
+            this.showLoadingError(-4, '检测到页面渲染白屏，请点击重试');
+          }
+        } catch { }
+      }, 2500);
     });
     mainView.webContents.on('did-fail-load', (_e, errorCode, errorDescription, _validatedURL, isMainFrame) => {
       if (isMainFrame && errorCode !== -3) {
         console.warn(`[WindowManager] 主站加载异常 (${errorCode}): ${errorDescription}`);
+        this.isMainAppLoaded = false;
         this.showLoadingError(errorCode, errorDescription);
       }
     });
+    mainView.webContents.on('render-process-gone', (_e, details) => {
+      if (details.reason === 'clean-exit') return;
+      console.error(`[WindowManager] 💥 主站渲染进程异常退出 (reason: ${details.reason}, exitCode: ${details.exitCode})`);
+      this.isMainAppLoaded = false;
+      if (this.blankCheckTimer) {
+        clearTimeout(this.blankCheckTimer);
+        this.blankCheckTimer = null;
+      }
 
-    let startUrl = process.env.ELECTRON_START_URL || APP_CONFIG.siteUrl || APP_CONFIG.productionUrl;
+      const now = Date.now();
+      if (now - this.lastMainCrashAt > 60000) {
+        this.mainCrashCount = 0;
+      }
+      this.lastMainCrashAt = now;
+      this.mainCrashCount++;
+
+      if (this.mainCrashCount <= 1) {
+        this.showLoadingOverlay();
+        setTimeout(() => {
+          if (mainView.webContents.isDestroyed()) return;
+          const retryUrl = this.getMainStartUrl();
+          if (retryUrl) {
+            mainView.webContents.loadURL(retryUrl).catch((err) => {
+              this.showLoadingError(-3, err?.message || '渲染进程恢复失败');
+            });
+          } else {
+            mainView.webContents.reload();
+          }
+        }, 1500);
+      } else {
+        this.showLoadingError(-3, `页面渲染进程崩溃 (${details.reason})，请点击重试`);
+      }
+    });
+    mainView.webContents.on('unresponsive', () => {
+      console.warn('[WindowManager] ⚠️ 主站页面响应超时 (unresponsive)');
+    });
+    mainView.webContents.on('responsive', () => {
+      console.log('[WindowManager] ✅ 主站页面已恢复响应');
+    });
+
+    const startUrl = this.getMainStartUrl();
 
     if (!startUrl) {
       const loc = getLocale(this.currentLanguage);
       console.error('[WindowManager] Site URL is not configured (NEXT_PUBLIC_SITE_ORIGIN missing)');
       this.showLoadingError(-1, loc.dialogs.projectDirNotFound || 'Site URL is not configured');
     } else {
-      if (this.currentLanguage && this.currentLanguage !== 'zh') {
-        try {
-          const u = new URL(startUrl);
-          const match = u.pathname.match(supportedLangRegex);
-          if (!match) {
-            u.pathname = `/${this.currentLanguage}${u.pathname}`;
-            startUrl = u.toString();
-          }
-        } catch { }
-      }
       this.showLoadingOverlay();
       mainView.webContents.loadURL(startUrl).catch((err) => {
         console.error('[WindowManager] 站点加载失败:', err?.message || err);
@@ -2541,6 +2688,17 @@ export class WindowManager {
       this.externalWebWindow = null;
     }
 
+    if (this.hideLoadingTimer) {
+      clearTimeout(this.hideLoadingTimer);
+      this.hideLoadingTimer = null;
+    }
+    if (this.blankCheckTimer) {
+      clearTimeout(this.blankCheckTimer);
+      this.blankCheckTimer = null;
+    }
+    this.mainAppReadyListeners = [];
+    this.mainLastHttpError = null;
+    this.mainCrashCount = 0;
     this.mainWindow = null;
     this.isMainAppLoaded = false;
     this.isLoadingVisible = false;
