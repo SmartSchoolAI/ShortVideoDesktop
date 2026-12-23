@@ -6329,7 +6329,7 @@ async function listenSSEForModule(
   let consecutiveAuthFailures = 0;
   let consecutiveClientFailures = 0;
   let consecutiveGeneralFailures = 0;
-  const MAX_SSE_AUTH_FAILURES = 3;
+  const MAX_SSE_AUTH_FAILURES = 1;
   const MAX_SSE_CLIENT_FAILURES = 3;
   const MAX_SSE_GENERAL_FAILURES = 10;
 
@@ -6599,7 +6599,7 @@ async function main() {
   let consecutivePollAuthErrors = 0;
   let consecutivePollClientErrors = 0;
   let consecutivePollGeneralErrors = 0;
-  const MAX_POLL_AUTH_FAILURES = 3;
+  const MAX_POLL_AUTH_FAILURES = 1;
   const MAX_POLL_CLIENT_FAILURES = 5;
   while (true) {
     if (isCircuitBreakerTripped) {

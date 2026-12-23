@@ -2059,6 +2059,20 @@ export class WindowManager {
     return '';
   }
 
+  private isJwtExpired(token: string): boolean {
+    try {
+      const parts = token.trim().split('.');
+      if (parts.length !== 3) return false;
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf-8'));
+      if (payload && typeof payload.exp === 'number') {
+        return payload.exp * 1000 <= Date.now() + 30000;
+      }
+    } catch { }
+    return false;
+  }
+
   /**
    * 获取当前桌面客户端主站已登录用户的 Auth Token (JWT)
    */
@@ -2098,7 +2112,7 @@ export class WindowManager {
         `);
           if (rawToken && typeof rawToken === 'string' && rawToken.trim()) {
             const decrypted = this.decryptTokenString(rawToken);
-            if (decrypted) {
+            if (decrypted && !this.isJwtExpired(decrypted)) {
               this.persistSessionToken(sessionFile, decrypted);
               return decrypted;
             }
@@ -2114,7 +2128,7 @@ export class WindowManager {
       for (const c of cookies) {
         if ((c.name === 'token' || c.name === 'TokenKeyName' || c.name === 'auth_token') && c.value) {
           const decrypted = this.decryptTokenString(c.value);
-          if (decrypted) {
+          if (decrypted && !this.isJwtExpired(decrypted)) {
             this.persistSessionToken(sessionFile, decrypted);
             return decrypted;
           }
@@ -2145,7 +2159,11 @@ export class WindowManager {
         const raw = fs.readFileSync(sessionFile, 'utf-8');
         const parsed = JSON.parse(raw);
         if (parsed?.token && typeof parsed.token === 'string') {
-          return this.decryptTokenString(parsed.token);
+          const decrypted = this.decryptTokenString(parsed.token);
+          if (decrypted && !this.isJwtExpired(decrypted)) {
+            return decrypted;
+          }
+          try { fs.unlinkSync(sessionFile); } catch (_) { }
         }
       }
     } catch (_) { }
